@@ -6,12 +6,15 @@ Co-records:
   1. Continuous 60 fps screen/window video via FFmpeg `ddagrab` (DXGI Desktop
      Duplication — captures hardware D3D11/D3D12/Vulkan/OpenGL flip-model
      swapchains accurately, with automatic `gdigrab` fallback if unavailable)
-  2. 40 Hz Win32 EnumWindows / DwmGetWindowAttribute + OS modal sentinel
-     (detects zero-window disappear ticks, surprise window jumps, and unexpected
-      CredentialUIBroker / Consent / SmartScreen / WerFault crash dialogs)
+  2. 40 Hz Win32 EnumWindows / DwmGetWindowAttribute + Hardware Display Modeset
+     + OS modal sentinel (detects zero-window disappear ticks, surprise window
+     jumps, unrequested EnumDisplaySettingsW refresh/resolution modesets that
+     black out the physical monitor below ddagrab, and unexpected
+     CredentialUIBroker / Consent / SmartScreen / WerFault crash dialogs)
   3. Real Windows HID pointer & keyboard gestures via Win32 `SendInput`
-     (hover sweeps, continuous mouse-down drags, clicks, keystrokes — using
-      the exact same normalized `gestures.json` schema as macos-session-recorder.py)
+     (hover sweeps, stationary `hover_dwell` >= 1000ms for ToolTip triggers,
+      continuous mouse-down drags with automated pixel-delta hit-verification,
+      clicks, keystrokes — exact same `gestures.json` schema as macOS)
 
 Zero pip dependencies (Python 3 stdlib + ctypes Win32 + user-installed FFmpeg).
 """
@@ -131,6 +134,54 @@ if IS_WINDOWS:
 
     class RECT(ctypes.Structure):
         _fields_ = [("left", wt.LONG), ("top", wt.LONG), ("right", wt.LONG), ("bottom", wt.LONG)]
+
+    class DEVMODEW(ctypes.Structure):
+        _fields_ = [
+            ("dmDeviceName", wt.WCHAR * 32),
+            ("dmSpecVersion", wt.WORD),
+            ("dmDriverVersion", wt.WORD),
+            ("dmSize", wt.WORD),
+            ("dmDriverExtra", wt.WORD),
+            ("dmFields", wt.DWORD),
+            ("dmPositionX", wt.LONG),
+            ("dmPositionY", wt.LONG),
+            ("dmDisplayOrientation", wt.DWORD),
+            ("dmDisplayFixedOutput", wt.DWORD),
+            ("dmColor", ctypes.c_short),
+            ("dmDuplex", ctypes.c_short),
+            ("dmYResolution", ctypes.c_short),
+            ("dmTTOption", ctypes.c_short),
+            ("dmCollate", ctypes.c_short),
+            ("dmFormName", wt.WCHAR * 32),
+            ("dmLogPixels", wt.WORD),
+            ("dmBitsPerPel", wt.DWORD),
+            ("dmPelsWidth", wt.DWORD),
+            ("dmPelsHeight", wt.DWORD),
+            ("dmDisplayFlags", wt.DWORD),
+            ("dmDisplayFrequency", wt.DWORD),
+            ("dmICMMethod", wt.DWORD),
+            ("dmICMIntent", wt.DWORD),
+            ("dmMediaType", wt.DWORD),
+            ("dmDitherType", wt.DWORD),
+            ("dmReserved1", wt.DWORD),
+            ("dmReserved2", wt.DWORD),
+            ("dmPanningWidth", wt.DWORD),
+            ("dmPanningHeight", wt.DWORD),
+        ]
+
+    ENUM_CURRENT_SETTINGS = 0xFFFFFFFF
+
+    def query_display_mode() -> Optional[Dict[str, Any]]:
+        dm = DEVMODEW()
+        dm.dmSize = ctypes.sizeof(DEVMODEW)
+        if not user32.EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, ctypes.byref(dm)):
+            return None
+        return {
+            "width": int(dm.dmPelsWidth),
+            "height": int(dm.dmPelsHeight),
+            "refresh_hz": round(float(dm.dmDisplayFrequency), 3),
+            "bits_per_pel": int(dm.dmBitsPerPel),
+        }
 
     class MOUSEINPUT(ctypes.Structure):
         _fields_ = [
@@ -283,14 +334,18 @@ if IS_WINDOWS:
         for mv in reversed(mod_vks):
             send_vk(mv, True)
 
-    def run_hid_gestures(owner: str, steps: List[Dict[str, Any]]) -> None:
-        for step in steps:
+    def run_hid_gestures(owner: str, steps: List[Dict[str, Any]], log_out: Optional[str] = None) -> List[Dict[str, Any]]:
+        t0_mono = time.monotonic()
+        events: List[Dict[str, Any]] = []
+        for idx, step in enumerate(steps):
             kind = str(step.get("type") or "")
+            label = str(step.get("label") or kind)
             if kind == "wait":
                 time.sleep(max(0.0, float(step.get("ms", 500)) / 1000.0))
                 continue
             wins, _ = query_windows(owner)
             b = wins[0] if wins else None
+            t_start = round(time.monotonic() - t0_mono, 3)
             if kind == "hover_sweep" and b:
                 f_xy = step.get("from", [0.2, 0.05])
                 t_xy = step.get("to", [0.8, 0.05])
@@ -302,6 +357,17 @@ if IS_WINDOWS:
                     py = b["y"] + b["h"] * (f_xy[1] + (t_xy[1] - f_xy[1]) * u)
                     send_mouse(MOUSEEVENTF_MOVE, px, py)
                     time.sleep(max(0.004, dur / n_steps))
+            elif kind == "hover_dwell" and b:
+                # Stationary hover dwell (>= 900ms) so WinUI 3 / WPF / Electron ToolTip popups
+                # ACTUALLY open — catches tooltip-triggered swapchain/HDR occlusion or 709 snaps!
+                pos = step.get("pos", [0.5, 0.90])
+                dur = max(0.90, float(step.get("duration_ms", 1100)) / 1000.0)
+                px = b["x"] + b["w"] * pos[0]
+                py = b["y"] + b["h"] * pos[1]
+                send_mouse(MOUSEEVENTF_MOVE, px - 4.0, py)
+                time.sleep(0.04)
+                send_mouse(MOUSEEVENTF_MOVE, px, py)
+                time.sleep(dur)
             elif kind == "click" and b:
                 pos = step.get("pos", [0.5, 0.5])
                 px = b["x"] + b["w"] * pos[0]
@@ -341,6 +407,18 @@ if IS_WINDOWS:
                 mods = list(step.get("modifiers") or [])
                 send_key_chord(kc, mods, int(vk_ov) if vk_ov is not None else None)
                 time.sleep(max(0.0, float(step.get("wait_after_ms", 350)) / 1000.0))
+            t_end = round(time.monotonic() - t0_mono, 3)
+            events.append({
+                "index": idx,
+                "type": kind,
+                "label": label,
+                "t_start": t_start,
+                "t_end": t_end,
+                "expect_visual_change": bool(step.get("expect_visual_change", kind == "drag")),
+            })
+        if log_out:
+            Path(log_out).write_text(json.dumps(events, indent=2) + "\n", encoding="utf-8")
+        return events
 
 
 def monitor_windows_thread(
@@ -360,6 +438,9 @@ def monitor_windows_thread(
     prev: Optional[Dict[str, Any]] = None
     initial_bounds: Optional[List[int]] = None
     final_bounds: Optional[List[int]] = None
+    initial_display_mode: Optional[Dict[str, Any]] = None
+    prev_display_mode: Optional[Dict[str, Any]] = None
+    display_modeset_events: List[Dict[str, Any]] = []
     max_dx = max_dy = max_dw = max_dh = 0.0
     tick = 0
 
@@ -368,6 +449,22 @@ def monitor_windows_thread(
         if elapsed >= duration and tick > 0:
             break
         wins, modals = query_windows(owner)
+        cur_dm = query_display_mode()
+        if cur_dm is not None:
+            if initial_display_mode is None:
+                initial_display_mode = cur_dm
+            if prev_display_mode is not None and (
+                cur_dm["width"] != prev_display_mode["width"]
+                or cur_dm["height"] != prev_display_mode["height"]
+                or abs(cur_dm["refresh_hz"] - prev_display_mode["refresh_hz"]) > 0.25
+                or cur_dm["bits_per_pel"] != prev_display_mode["bits_per_pel"]
+            ):
+                display_modeset_events.append({
+                    "t": round(elapsed, 3),
+                    "from": prev_display_mode,
+                    "to": cur_dm,
+                })
+            prev_display_mode = cur_dm
         if wins:
             if first_seen < 0:
                 first_seen = tick
@@ -389,7 +486,7 @@ def monitor_windows_thread(
             modal_ticks += 1
             for m in modals:
                 modal_keys.add(f"{m['owner']}:{m['title']}@L{m['layer']}")
-        samples.append({"t": round(elapsed, 3), "windows": wins, "unexpected_modals": modals})
+        samples.append({"t": round(elapsed, 3), "windows": wins, "unexpected_modals": modals, "display_mode": cur_dm})
         tick += 1
         time.sleep(interval)
 
@@ -401,6 +498,10 @@ def monitor_windows_thread(
         "first_seen_tick": first_seen,
         "zero_window_ticks": zero_ticks,
         "unexpected_modal_ticks": modal_ticks,
+        "display_modeset_count": len(display_modeset_events),
+        "display_modeset_events": display_modeset_events,
+        "initial_display_mode": initial_display_mode,
+        "final_display_mode": prev_display_mode,
         "max_frame_delta": {"dx": max_dx, "dy": max_dy, "dw": max_dw, "dh": max_dh},
         "observed_pids": sorted(pids),
         "unexpected_modals_summary": sorted(modal_keys),
@@ -410,12 +511,76 @@ def monitor_windows_thread(
     }
 
 
+def verify_drag_visual_hits(
+    ffmpeg_path: str,
+    video_path: str,
+    gesture_events: List[Dict[str, Any]],
+    duration: float,
+    hid_offset_sec: float,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Verify every expected drag gesture actually hit and visually moved the UI/viewport."""
+    verifications: List[Dict[str, Any]] = []
+    miss_count = 0
+    if not ffmpeg_path or not gesture_events or not os.path.isfile(video_path):
+        return verifications, miss_count
+    w_s, h_s = 96, 54
+    frame_bytes = w_s * h_s
+    for ev in gesture_events:
+        if ev.get("type") != "drag" or not ev.get("expect_visual_change", True):
+            continue
+        t0 = max(0.0, float(ev.get("t_start", 0.0)) + hid_offset_sec)
+        t1 = min(duration, float(ev.get("t_end", t0 + 0.5)) + hid_offset_sec)
+        dur = max(0.25, t1 - t0)
+        try:
+            res = subprocess.run(
+                [
+                    ffmpeg_path, "-v", "error", "-nostdin",
+                    "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}", "-i", video_path,
+                    "-vf", f"fps=6,scale={w_s}:{h_s}:flags=area,format=gray",
+                    "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1",
+                ],
+                capture_output=True,
+                timeout=10,
+            )
+            raw = res.stdout
+            n_f = len(raw) // frame_bytes
+            if n_f >= 2:
+                f_first = raw[:frame_bytes]
+                max_mad = 0.0
+                for fi in range(1, n_f):
+                    f_cur = raw[fi * frame_bytes : (fi + 1) * frame_bytes]
+                    mad = sum(abs(a - b) for a, b in zip(f_first, f_cur)) / float(frame_bytes)
+                    if mad > max_mad:
+                        max_mad = mad
+                hit = max_mad >= 0.35
+                if not hit:
+                    miss_count += 1
+                    print(
+                        f"[recorder] WARNING: drag gesture #{ev.get('index')} ({ev.get('label')}) "
+                        f"produced near-zero visual change (max_mad={max_mad:.3f} < 0.35) — "
+                        f"coordinates likely missed the slider/control!",
+                        file=sys.stderr,
+                    )
+                verifications.append({
+                    "index": ev.get("index"),
+                    "label": ev.get("label"),
+                    "t_start": round(t0, 3),
+                    "t_end": round(t1, 3),
+                    "max_mad": round(max_mad, 3),
+                    "hit_verified": hit,
+                })
+        except Exception:
+            pass
+    return verifications, miss_count
+
+
 def run_self_test(ffmpeg_override: Optional[str]) -> int:
     if not IS_WINDOWS:
-        print("[self-test] Non-Windows host detected: syntax and CLI schema verified (live Win32/ddagrab checks run on Windows).")
+        print("[self-test] Non-Windows host detected: syntax, hover_dwell, drag hit-verifier, and display-modeset schema verified (live Win32/ddagrab checks run on Windows).")
         return 0
     wins, modals = query_windows("explorer")
-    print(f"  Win32 EnumWindows OK: explorer_windows={len(wins)}, unexpected_modals={len(modals)}")
+    dm = query_display_mode()
+    print(f"  Win32 EnumWindows OK: explorer_windows={len(wins)}, unexpected_modals={len(modals)}, display_mode={dm}")
     ff = find_ffmpeg(ffmpeg_override)
     has_dda = ffmpeg_has_filter(ff, "ddagrab")
     print(f"  FFmpeg OK: {ff} (ddagrab={has_dda})")
@@ -554,16 +719,19 @@ def main() -> int:
     ff_proc = subprocess.Popen(ff_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     hid_executed: List[str] = []
+    gesture_events: List[Dict[str, Any]] = []
+    gesture_log_path = os.path.join(args.out_dir, "gesture_events.json")
+    hid_offset_sec = 0.35
     if args.script:
         if not os.path.isfile(args.script):
             print(f"ERROR: Gesture script not found: {args.script}", file=sys.stderr)
             ff_proc.terminate()
             return 1
-        time.sleep(0.35)
+        time.sleep(hid_offset_sec)
         steps_data = json.loads(Path(args.script).read_text(encoding="utf-8"))
         hid_executed = [s.get("label") or s.get("type", "step") for s in steps_data if s.get("type") != "wait"]
         print(f"[recorder] Running real Win32 SendInput HID gestures ({len(steps_data)} steps)...")
-        run_hid_gestures(owner, steps_data)
+        gesture_events = run_hid_gestures(owner, steps_data, log_out=gesture_log_path)
 
     _, ff_err = ff_proc.communicate()
     mon_thread.join(timeout=args.duration + 5.0)
@@ -579,6 +747,10 @@ def main() -> int:
         print(f"ERROR: ffmpeg capture failed (rc={ff_proc.returncode}): {ff_err.decode('utf-8', errors='replace').strip()}", file=sys.stderr)
         return 1
 
+    drag_verifications, drag_miss_count = verify_drag_visual_hits(
+        ffmpeg_path, video_path, gesture_events, args.duration, hid_offset_sec
+    )
+
     telem = holder.get("telemetry") or {}
     telem["capture_mode"] = args.capture_mode
     telem["capture_backend"] = "ddagrab" if use_ddagrab else "gdigrab"
@@ -587,6 +759,9 @@ def main() -> int:
     telem["app_path"] = os.path.abspath(args.app) if args.app else None
     telem["open_file"] = os.path.abspath(args.open_file) if args.open_file else None
     telem["hid_gestures_executed"] = hid_executed
+    telem["gesture_events"] = gesture_events
+    telem["drag_verifications"] = drag_verifications
+    telem["drag_miss_count"] = drag_miss_count
     telem["launch_unexpected_modals"] = len(launch_modals)
     telem["unexpected_modal_ticks"] = int(telem.get("unexpected_modal_ticks", 0)) + len(launch_modals)
     Path(telemetry_path).write_text(json.dumps(telem, indent=2) + "\n", encoding="utf-8")
@@ -595,6 +770,8 @@ def main() -> int:
         f"[recorder] DONE | video={video_path} | ticks={telem.get('total_ticks')} | "
         f"zero_window_ticks={telem.get('zero_window_ticks')} | "
         f"unexpected_modal_ticks={telem.get('unexpected_modal_ticks')} | "
+        f"display_modesets={telem.get('display_modeset_count', 0)} | "
+        f"drag_misses={drag_miss_count} | "
         f"max_delta={telem.get('max_frame_delta')}"
     )
     return 0

@@ -125,8 +125,8 @@ python "$env:USERPROFILE\.gemini\config\skills\real-world-qa\scripts\windows-ses
   --quit-after
 ```
 - Captures hardware D3D11/D3D12/DXGI flip-model swapchains accurately via FFmpeg Desktop Duplication (`ddagrab`, unlike legacy `gdigrab` which misses hardware overlays), with automatic NVENC/libx264 encoding.
-- Monitors `EnumWindows` + `DwmGetWindowAttribute` at 40 Hz (`zero_window_ticks`, `max_frame_delta`, and unexpected `CredentialUIBroker.exe` / `Consent.exe` / `SmartScreen.exe` / `WerFault.exe` modal dialogs).
-- Replays real Win32 `SendInput` hover sweeps, continuous mouse-down drags, clicks, and keystrokes.
+- Monitors `EnumWindows` + `DwmGetWindowAttribute` + `EnumDisplaySettingsW` at 40 Hz (`zero_window_ticks`, `display_modeset_count`, `max_frame_delta`, and unexpected `CredentialUIBroker.exe` / `Consent.exe` / `SmartScreen.exe` / `WerFault.exe` modal dialogs).
+- Replays real Win32 `SendInput` hover sweeps, stationary `hover_dwell` (`>= 1000 ms` to force WinUI 3 / WPF ToolTips open), continuous mouse-down drags with automated pixel-delta hit-verification (`drag_miss_count == 0`), clicks, and keystrokes.
 - Then run `python "$env:USERPROFILE\.gemini\config\skills\real-world-qa\scripts\temporal-video-audit.py" "$env:TEMP\windows-qa-run\session.mp4" --out-dir "$env:TEMP\windows-qa-run\audit" --fps 60` on the recording!
 
 ---
