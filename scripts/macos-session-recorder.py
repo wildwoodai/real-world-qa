@@ -68,6 +68,16 @@ struct FrameDelta: Codable {
     let dh: Double
 }
 
+struct DisplayModesetEvent: Codable {
+    let t: Double
+    let from_hz: Double
+    let to_hz: Double
+    let width: Int
+    let height: Int
+    let pixel_width: Int
+    let pixel_height: Int
+}
+
 struct TelemetryReport: Codable {
     let owner_query: String
     let duration_sec: Double
@@ -76,6 +86,10 @@ struct TelemetryReport: Codable {
     let first_seen_tick: Int
     let zero_window_ticks: Int
     let unexpected_modal_ticks: Int
+    let display_modeset_count: Int
+    let initial_display_refresh_hz: Double
+    let final_display_refresh_hz: Double
+    let display_modeset_events: [DisplayModesetEvent]
     let max_frame_delta: FrameDelta
     let observed_pids: [Int32]
     let unexpected_modals_summary: [String]
@@ -196,10 +210,38 @@ func runMonitor(owner: String, duration: Double, hz: Double, outPath: String) {
     var finalBounds: [Double]? = nil
     var maxDx = 0.0, maxDy = 0.0, maxDw = 0.0, maxDh = 0.0
 
+    // 40 Hz Hardware Display Modeset Sentinel: catches unrequested CGDisplaySetDisplayMode
+    // refresh-rate/mode switches that blank the physical display below screencapture!
+    let mainDisplay = CGMainDisplayID()
+    func queryDisplayMode() -> (hz: Double, w: Int, h: Int, pw: Int, ph: Int) {
+        guard let mode = CGDisplayCopyDisplayMode(mainDisplay) else {
+            return (0.0, 0, 0, 0, 0)
+        }
+        return (mode.refreshRate, mode.width, mode.height, mode.pixelWidth, mode.pixelHeight)
+    }
+    let initMode = queryDisplayMode()
+    var prevMode = initMode
+    var modesetEvents: [DisplayModesetEvent] = []
+
     var tick = 0
     while true {
         let elapsed = Date().timeIntervalSince(start)
         if elapsed >= duration && tick > 0 { break }
+        let curMode = queryDisplayMode()
+        if curMode.w > 0 && prevMode.w > 0 &&
+           (abs(curMode.hz - prevMode.hz) > 0.1 || curMode.w != prevMode.w || curMode.h != prevMode.h ||
+            curMode.pw != prevMode.pw || curMode.ph != prevMode.ph) {
+            modesetEvents.append(DisplayModesetEvent(
+                t: (elapsed * 1000.0).rounded() / 1000.0,
+                from_hz: (prevMode.hz * 100.0).rounded() / 100.0,
+                to_hz: (curMode.hz * 100.0).rounded() / 100.0,
+                width: curMode.w,
+                height: curMode.h,
+                pixel_width: curMode.pw,
+                pixel_height: curMode.ph
+            ))
+            prevMode = curMode
+        }
         let (wins, modals) = queryWindows(ownerQuery: owner)
         if !wins.isEmpty {
             if firstSeenTick < 0 { firstSeenTick = tick }
@@ -236,6 +278,10 @@ func runMonitor(owner: String, duration: Double, hz: Double, outPath: String) {
         first_seen_tick: firstSeenTick,
         zero_window_ticks: zeroTicks,
         unexpected_modal_ticks: modalTicks,
+        display_modeset_count: modesetEvents.count,
+        initial_display_refresh_hz: (initMode.hz * 100.0).rounded() / 100.0,
+        final_display_refresh_hz: (prevMode.hz * 100.0).rounded() / 100.0,
+        display_modeset_events: modesetEvents,
         max_frame_delta: FrameDelta(dx: maxDx, dy: maxDy, dw: maxDw, dh: maxDh),
         observed_pids: Array(pids).sorted(),
         unexpected_modals_summary: Array(modalKeys).sorted(),
@@ -254,18 +300,41 @@ func runMonitor(owner: String, duration: Double, hz: Double, outPath: String) {
     }
 }
 
-func runHid(owner: String, scriptPath: String) {
+struct GestureEventLog: Codable {
+    let index: Int
+    let type: String
+    let label: String
+    let t_start: Double
+    let t_end: Double
+    let expect_visual_change: Bool
+}
+
+func runHid(owner: String, scriptPath: String, logOutPath: String) {
     guard let data = try? Data(contentsOf: URL(fileURLWithPath: scriptPath)),
           let steps = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
         fputs("ERROR reading gesture script: \(scriptPath)\n", stderr)
         exit(1)
     }
-    for step in steps {
+    let t0 = Date()
+    var logs: [GestureEventLog] = []
+    for (idx, step) in steps.enumerated() {
         let kind = (step["type"] as? String) ?? ""
+        let label = (step["label"] as? String) ?? kind
+        let expectChange = (step["expect_visual_change"] as? Bool) ?? (kind == "drag")
+        let tStart = Date().timeIntervalSince(t0)
         switch kind {
         case "wait":
             let ms = (step["ms"] as? Double) ?? 500
             usleep(UInt32(max(0, ms * 1000.0)))
+        case "hover_dwell":
+            // Stationary pointer dwell (>= 900 ms) so OS/framework hover ToolTip popups ALWAYS fire!
+            guard let b = primaryBounds(ownerQuery: owner),
+                  let pos = step["pos"] as? [Double], pos.count == 2 else { continue }
+            let px = b.x + b.w * pos[0]
+            let py = b.y + b.h * pos[1]
+            let durMs = max(900.0, (step["duration_ms"] as? Double) ?? 1100.0)
+            postMouse(.mouseMoved, x: px, y: py)
+            usleep(UInt32(durMs * 1000.0))
         case "hover_sweep":
             guard let b = primaryBounds(ownerQuery: owner),
                   let fromArr = step["from"] as? [Double], fromArr.count == 2,
@@ -328,6 +397,24 @@ func runHid(owner: String, scriptPath: String) {
         default:
             break
         }
+        let tEnd = Date().timeIntervalSince(t0)
+        if kind != "wait" {
+            logs.append(GestureEventLog(
+                index: idx,
+                type: kind,
+                label: label,
+                t_start: (tStart * 1000.0).rounded() / 1000.0,
+                t_end: (tEnd * 1000.0).rounded() / 1000.0,
+                expect_visual_change: expectChange
+            ))
+        }
+    }
+    if !logOutPath.isEmpty {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted]
+        if let encoded = try? enc.encode(logs) {
+            try? encoded.write(to: URL(fileURLWithPath: logOutPath))
+        }
     }
 }
 
@@ -351,7 +438,7 @@ case "monitor":
     let out = argVal("--out")
     runMonitor(owner: owner, duration: dur, hz: hz, outPath: out)
 case "hid":
-    runHid(owner: argVal("--owner"), scriptPath: argVal("--script"))
+    runHid(owner: argVal("--owner"), scriptPath: argVal("--script"), logOutPath: argVal("--log-out"))
 default:
     fputs("Unknown subcommand: \(cmd)\n", stderr)
     exit(1)
@@ -528,17 +615,23 @@ def main() -> int:
 
     # Give screencapture ~0.25s to start streaming before HID actions begin
     hid_executed: List[str] = []
+    gesture_log_path = os.path.join(args.out_dir, "gesture_events.json")
+    hid_offset_sec = 0.30
     if args.script:
         if not os.path.isfile(args.script):
             print(f"ERROR: Gesture script not found: {args.script}", file=sys.stderr)
             sc_proc.terminate()
             mon_proc.terminate()
             return 1
-        time.sleep(0.30)
+        time.sleep(hid_offset_sec)
         steps_data = json.loads(Path(args.script).read_text(encoding="utf-8"))
         hid_executed = [s.get("label") or s.get("type", "step") for s in steps_data if s.get("type") != "wait"]
         print(f"[recorder] Running real HID gestures ({len(steps_data)} steps)...")
-        hid_proc = subprocess.run([helper, "hid", "--owner", owner, "--script", args.script], capture_output=True, text=True)
+        hid_proc = subprocess.run(
+            [helper, "hid", "--owner", owner, "--script", args.script, "--log-out", gesture_log_path],
+            capture_output=True,
+            text=True,
+        )
         if hid_proc.returncode != 0:
             print(f"WARNING: HID driver stderr: {hid_proc.stderr.strip()}", file=sys.stderr)
 
@@ -573,6 +666,79 @@ def main() -> int:
         )
         return 1
 
+    # Verify every drag gesture actually hit and visually moved the UI/viewport (catches 5-pixel coordinate misses!)
+    gesture_events: List[Dict[str, Any]] = []
+    drag_verifications: List[Dict[str, Any]] = []
+    drag_miss_count = 0
+    if os.path.isfile(gesture_log_path):
+        try:
+            gesture_events = json.loads(Path(gesture_log_path).read_text(encoding="utf-8"))
+        except Exception:
+            gesture_events = []
+
+    def find_ffmpeg_bin() -> Optional[str]:
+        import shutil
+        for candidate in [
+            shutil.which("ffmpeg"),
+            "/opt/homebrew/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+            "/Applications/Framecraft.app/Contents/Resources/tools/ffmpeg/bin/ffmpeg",
+        ]:
+            if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        return None
+
+    ffmpeg_bin = find_ffmpeg_bin()
+    if ffmpeg_bin and gesture_events:
+        w_s, h_s = 96, 54
+        frame_bytes = w_s * h_s
+        for ev in gesture_events:
+            if ev.get("type") != "drag" or not ev.get("expect_visual_change", True):
+                continue
+            t0 = max(0.0, float(ev.get("t_start", 0.0)) + hid_offset_sec)
+            t1 = min(args.duration, float(ev.get("t_end", t0 + 0.5)) + hid_offset_sec)
+            dur = max(0.25, t1 - t0)
+            try:
+                res = subprocess.run(
+                    [
+                        ffmpeg_bin, "-v", "error", "-nostdin",
+                        "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}", "-i", video_path,
+                        "-vf", f"fps=6,scale={w_s}:{h_s}:flags=area,format=gray",
+                        "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1",
+                    ],
+                    capture_output=True,
+                    timeout=10,
+                )
+                raw = res.stdout
+                n_f = len(raw) // frame_bytes
+                if n_f >= 2:
+                    f_first = raw[:frame_bytes]
+                    max_mad = 0.0
+                    for fi in range(1, n_f):
+                        f_cur = raw[fi * frame_bytes : (fi + 1) * frame_bytes]
+                        mad = sum(abs(a - b) for a, b in zip(f_first, f_cur)) / float(frame_bytes)
+                        if mad > max_mad:
+                            max_mad = mad
+                    hit = max_mad >= 0.35
+                    if not hit:
+                        drag_miss_count += 1
+                        print(
+                            f"[recorder] WARNING: drag gesture #{ev.get('index')} ({ev.get('label')}) "
+                            f"produced near-zero visual change (max_mad={max_mad:.3f} < 0.35) — "
+                            f"coordinates likely missed the slider/control!",
+                            file=sys.stderr,
+                        )
+                    drag_verifications.append({
+                        "index": ev.get("index"),
+                        "label": ev.get("label"),
+                        "t_start": round(t0, 3),
+                        "t_end": round(t1, 3),
+                        "max_mad": round(max_mad, 3),
+                        "hit_verified": hit,
+                    })
+            except Exception:
+                pass
+
     # Enrich telemetry.json with capture metadata
     telem = json.loads(Path(telemetry_path).read_text(encoding="utf-8"))
     telem["capture_mode"] = args.capture_mode
@@ -581,6 +747,9 @@ def main() -> int:
     telem["app_path"] = os.path.abspath(args.app) if args.app else None
     telem["open_file"] = os.path.abspath(args.open_file) if args.open_file else None
     telem["hid_gestures_executed"] = hid_executed
+    telem["gesture_events"] = gesture_events
+    telem["drag_verifications"] = drag_verifications
+    telem["drag_miss_count"] = drag_miss_count
     telem["launch_unexpected_modals"] = len(launch_modals)
     telem["unexpected_modal_ticks"] = int(telem.get("unexpected_modal_ticks", 0)) + len(launch_modals)
     Path(telemetry_path).write_text(json.dumps(telem, indent=2) + "\n", encoding="utf-8")
@@ -589,6 +758,8 @@ def main() -> int:
         f"[recorder] DONE | video={video_path} | ticks={telem['total_ticks']} | "
         f"zero_window_ticks={telem['zero_window_ticks']} | "
         f"unexpected_modal_ticks={telem['unexpected_modal_ticks']} | "
+        f"display_modesets={telem.get('display_modeset_count', 0)} | "
+        f"drag_misses={drag_miss_count} | "
         f"max_delta={telem['max_frame_delta']}"
     )
     return 0

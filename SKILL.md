@@ -30,10 +30,11 @@ Stop shipping bugs that pass every unit test, formal check, and static screensho
 
 | Blind Spot | What Passes | What Breaks in Real Life | How `real-world-qa` Catches It |
 | :--- | :--- | :--- | :--- |
-| **Static single-frame screenshots** | End-state PNG at `t = 2s` looks crisp | 1 Hz black/scissor flash, 1-frame Play/Pause flash, 15–30 Hz scrub strobe, HDR→709→HDR ramp, 1–4 frame window disappear | Continuous **30–60 fps video recording** + frame-by-frame triad-rebound & tile-blackout signal audit (`temporal-video-audit.py`) |
-| **Synthetic API / keyboard shortcuts** | `Seek(t)` unit test or menu shortcut passes | Real mouse hover fires `ToolTip` popup or `Slider` thumb popup that hides the Metal/GPU layer to solid black while dragging | **Real OS HID pointer gestures** (`mouseMoved` hover sweep, `leftMouseDown` → continuous `leftMouseDragged` → `leftMouseUp`) |
-| **Test-bypass env vars & dev builds** | Ad-hoc build with `LICENSE_DIR` / mocked auth passes | Cross-binary Keychain ACL prompt (`SecurityAgent`), Gatekeeper rejection, Launcher → Studio handoff window jump | **Ship-Artifact Parity**: test the **actual signed/installed bundle** via **real OS user entrypoints** (`open -a`, double-click, prod URL) with an **all-layer OS modal sentinel** |
-| **Developer self-rationalization** | Same-turn agent assumes glitch is "just capture noise" | Obvious flicker ships to the user | **Hard Quantitative Gate (`qa-gate.mjs`)** + automatic **3-up anomaly contact sheets** (`BEFORE | GLITCH | AFTER`) inspected via `read_file` |
+| **Static single-frame screenshots** | End-state PNG at `t = 2s` looks crisp | 1 Hz black/scissor flash, 2-frame Play/Pause HDR→709→HDR pop, 15–30 Hz scrub strobe, 1–4 frame window disappear | Continuous **30–60 fps video recording** + frame-by-frame triad-rebound, tile-blackout & transient tone-pop audit (`temporal-video-audit.py`) |
+| **Synthetic API / keyboard shortcuts / missed clicks** | `Seek(t)` unit test passes, or blind `drag` misses a slider by 6 px and silently passes | Real UI Play-button click flickers; hovering ≥1s triggers a `ToolTip` popup that drops HDR to 709 or blanks video; playhead drag reverts to 709 | **Real OS HID gestures + Visual Hit-Verification**: `hover_dwell` (`≥1000 ms` to force tooltips open), direct UI button `click`s, and automated `drag_miss_count == 0` pixel-delta verification |
+| **Compositor-only capture missing hardware display blackouts** | `screencapture` video looks clean (`0` black frames) | App calls `CGDisplaySetDisplayMode` (120→59.94 Hz) mid-playback/after pause, cutting the physical monitor to solid black for 0.5–2 s *below* screen capture! | **40 Hz Hardware Display Modeset Sentinel** (`CGDisplayCopyDisplayMode` polling in `macos-session-recorder.py` → hard gate failure on `display_modeset_count > 0`) |
+| **Test-bypass env vars & single-mode checks** | Ad-hoc build with `LICENSE_DIR` passes, or only Cinema Mode tested while Pro Mode breaks | Cross-binary Keychain ACL prompt (`SecurityAgent`), Pro Mode paused-drag/pause 709 revert, Launcher → Studio handoff jump | **Ship-Artifact Parity + Multi-Mode Matrix**: test the **actual signed/installed bundle** via **real OS entrypoints** across **every primary mode** (e.g., Cinema AND Pro) with zero bypasses |
+| **Developer self-rationalization** | Same-turn agent assumes glitch is "just capture noise" or skips QA after "small UI/logo tweaks" | Obvious flicker ships to the user | **Hard Quantitative Gate (`qa-gate.mjs`)** + automatic **3-up anomaly contact sheets** (`BEFORE \| GLITCH \| AFTER`) inspected via `read_file` on **every** release candidate |
 
 ---
 
@@ -61,14 +62,16 @@ Select the matching real-world journey from [references/HUMAN-JOURNEY-CHECKLISTS
 Every real-world UI/media session MUST capture **continuous 30–60 fps video** PLUS **40 Hz OS/runtime telemetry** covering ALL applicable human gestures:
 1. **Cold Launch via Real OS Entrypoint** with **real user media/data** (never only a 16×16 synthetic file).
 2. **Uninterrupted Watch (5–10 s)** during active playback, scrolling, or animation (catches 1 Hz timer/auto-scaler glitches and stutter/freeze runs).
-3. **Slow Pointer Hover Sweep** across toolbars, buttons, sliders, and viewport edges (catches hover `ToolTip` popups occluding native GPU surfaces or triggering flicker).
-4. **Real Mouse-Down Continuous Drag / Scrub** (both **while active/playing** AND **while paused/idle**): `mouseMoved` → `leftMouseDown` → smooth 60 Hz `leftMouseDragged` sweep (15% → 85% → 25%) → `leftMouseUp` (catches playhead blackout, slider strobing, and drag-thrash).
-5. **Rapid State Toggles** (Play/Pause × 4, Step/Arrow keys × 4, Tab/View switches × 2, Maximize ↔ Unmaximize, Window Resize drag).
-6. **Mode / Process Transitions** (e.g., Cinema ↔ Pro, Light ↔ Dark, HDR ↔ SDR, Route navigation) monitored at **40 Hz** for:
+3. **Stationary Pointer Tooltip Dwell (`hover_dwell`, ≥ 1000 ms) + Hover Sweep:** Dwell stationary for **≥ 1000 ms** directly on interactive controls that own tooltips (seek slider, Play/Pause button, toolbar icons) so OS/framework hover `ToolTip` popups (typically delayed 600–800 ms) ACTUALLY open — a fast 200 ms sweep will miss tooltip-triggered GPU/HDR occlusion bugs!
+4. **Hit-Verified Mouse-Down Continuous Drag / Scrub** (both **while active/playing** AND **while paused/idle**, in **every** view mode): `mouseMoved` → `leftMouseDown` → smooth 60 Hz `leftMouseDragged` sweep (15% → 85% → 25%) → `leftMouseUp`. Verify `drag_miss_count == 0` in `telemetry.json` (never trust a blind coordinate drag whose pixels didn't move — measure exact control coordinates from a full-window frame first!).
+5. **Direct UI-Button Clicks + Keyboard Toggles** (click the actual Play/Pause UI button × 4 AND press `Space` × 4, Step/Arrow keys × 4, Tab/View switches × 2, Maximize ↔ Unmaximize, Window Resize drag).
+6. **Mode / Process Transitions & Hardware Display Sentinel** (e.g., Cinema ↔ Pro, Light ↔ Dark, HDR ↔ SDR, Route navigation) monitored at **40 Hz** for:
    - `zero_window_ticks == 0` (app must NEVER disappear between frames)
+   - `display_modeset_count == 0` (app must NEVER trigger unrequested `CGDisplaySetDisplayMode` refresh-rate switches that black out the physical monitor below screen capture!)
+   - `drag_miss_count == 0` (every expected `drag` gesture must visually move the UI/content!)
    - Window frame continuity (`|dx|, |dy|, |dw|, |dh|` within tolerance — zero surprise jumps)
    - `unexpected_modal_ticks == 0` (no `SecurityAgent`, crash dialog, or broken permission sheet).
-7. **Clean Quit & Cold Relaunch** (verifies persistence, hardware display/audio restore, zero zombie processes, zero repeated prompts).
+7. **Clean Quit & Cold Relaunch** (verifies persistence, hardware display/audio restore, zero zombie processes, zero repeated prompts). **NEVER skip `real-world-qa` before any release push**, even when the latest commit only touched icons/UI/branding — always verify the exact build going to users!
 
 On macOS, run [scripts/macos-session-recorder.py](./scripts/macos-session-recorder.py) to co-record 60 fps window/screen video + 40 Hz `CGWindowList` + all-layer `SecurityAgent` sentinel + real `CGEvent` HID gestures in one command. On Windows 10/11, run [scripts/windows-session-recorder.py](./scripts/windows-session-recorder.py) to co-record 60 fps `ddagrab` DXGI swapchain video + 40 Hz Win32 `EnumWindows` / `CredentialUIBroker` / `WerFault` modal sentinel + real `SendInput` HID gestures using the exact same `gestures.json` format.
 
@@ -86,7 +89,7 @@ What `temporal-video-audit.py` automatically detects across **every single frame
 - **`TILE_SCISSOR_GLITCH`**: Per-tile 3×3 spatial grid blackout + rebound — catches 25%–50% corner/quadrant scissor glitches that whole-frame brightness averages miss!
 - **`STROBE_FLICKER`**: High-frequency oscillating luminance bursts (≥ 3 rapid alternating sign-flips within 0.5 s — catches 10–30 Hz scrub strobing and 1–4 Hz render loops).
 - **`VIEWPORT_DRAG_BLACKOUT`**: Sustained viewport plunge to near-black (100 ms – 5 s) while window chrome remains visible, rebounding back to content (catches mouse-down GPU surface hiding).
-- **`TONE_COLOR_SNAP`**: Abrupt brightness/highlight/contrast jump **while structural correlation stays high** (`corr >= 0.85`) — catches HDR ↔ Rec.709 / gamma / color-space snaps without false-triggering on video scene cuts!
+- **`TONE_COLOR_SNAP`**: Detects BOTH sustained color/gamma steps AND **transient 16–220 ms triad tone pops** (`F[pre] → snapped F[peak] → F[post]` while structural correlation stays high, `corr >= 0.85`) — catches even a 2-frame Play/Pause HDR ↔ Rec.709 flicker and mid-drag color reverts without false-triggering on video scene cuts!
 - **`FREEZE_STALL`** *(when `--expect-motion` is set)*: Unexpected duplicate-frame freeze runs (> 300 ms stall during expected motion).
 
 The script outputs:

@@ -97,7 +97,7 @@ function cmdSetArtifact(flags) {
   ledger.artifact = {
     signed_verified: parseBool(flags["signed-verified"], false),
     no_bypass_flags: parseBool(flags["no-bypass-flags"], true),
-    signature_summary: String(flags["signature-summary"] || ""),
+    signature_summary: String(flags["signature-summary"] || flags["signature-info"] || ""),
     sha256: flags.sha256 ? String(flags.sha256) : null,
     verified_at: new Date().toISOString(),
   };
@@ -132,6 +132,10 @@ function cmdRecordRun(flags) {
       zero_window_ticks: Number(rawT.zero_window_ticks || 0),
       unexpected_modal_ticks: Number(rawT.unexpected_modal_ticks || 0),
       unexpected_modals_summary: rawT.unexpected_modals_summary || [],
+      display_modeset_count: Number(rawT.display_modeset_count || 0),
+      display_modeset_events: rawT.display_modeset_events || [],
+      drag_miss_count: Number(rawT.drag_miss_count || 0),
+      drag_verifications: rawT.drag_verifications || [],
       max_frame_delta: rawT.max_frame_delta || { dx: 0, dy: 0, dw: 0, dh: 0 },
       observed_pids: rawT.observed_pids || [],
     };
@@ -276,6 +280,25 @@ function evaluateGate(ledger) {
             `${(r.telemetry.unexpected_modals_summary || []).join("; ")}).`
         );
       }
+      if ((r.telemetry.display_modeset_count || 0) > 0 && !waiverSet.has(`${r.id}::DISPLAY_MODESET`)) {
+        const evs = (r.telemetry.display_modeset_events || [])
+          .slice(0, 3)
+          .map((e) => `${e.from_hz}->${e.to_hz}Hz@${e.t}s`)
+          .join(", ");
+        blockers.push(
+          `${r.id}: Unrequested hardware display modeset detected (display_modeset_count=${r.telemetry.display_modeset_count}` +
+            `${evs ? `: ${evs}` : ""}) — causes physical display blackout/cutout below screen capture!`
+        );
+      }
+      if ((r.telemetry.drag_miss_count || 0) > 0 && !waiverSet.has(`${r.id}::DRAG_MISS`)) {
+        const missed = (r.telemetry.drag_verifications || [])
+          .filter((d) => !d.hit_verified)
+          .map((d) => `#${d.index}:${d.label}(mad=${d.max_mad})`)
+          .join(", ");
+        blockers.push(
+          `${r.id}: ${r.telemetry.drag_miss_count} drag gesture(s) produced zero visual movement (${missed || "target missed"}) — coordinates missed the slider/control!`
+        );
+      }
       if (r.max_frame_jump_limit !== null && r.max_frame_jump_limit !== undefined) {
         const d = r.telemetry.max_frame_delta || { dx: 0, dy: 0, dw: 0, dh: 0 };
         const worst = Math.max(d.dx || 0, d.dy || 0, d.dw || 0, d.dh || 0);
@@ -324,7 +347,7 @@ function renderMarkdown(ledger, result) {
     const cap = `${r.audit_summary.duration_sec}s @ ${r.audit_summary.analysis_fps} fps (${r.audit_summary.total_frames}f)`;
     const aud = `${r.audit_summary.verdict} (${r.audit_summary.anomaly_count} anomalies)`;
     const sent = r.telemetry
-      ? `zero_win=${r.telemetry.zero_window_ticks}, modals=${r.telemetry.unexpected_modal_ticks}`
+      ? `zero_win=${r.telemetry.zero_window_ticks}, modals=${r.telemetry.unexpected_modal_ticks}, modesets=${r.telemetry.display_modeset_count || 0}, drag_miss=${r.telemetry.drag_miss_count || 0}`
       : "N/A";
     lines.push(`| \`${r.id}\` | ${r.journey} | ${cap} | ${aud} | ${sent} | ${r.visual_notes} |`);
   }
@@ -413,6 +436,10 @@ function runSelfTest() {
         zero_window_ticks: 2,
         unexpected_modal_ticks: 1,
         unexpected_modals_summary: ["SecurityAgent:Keychain@L1000"],
+        display_modeset_count: 1,
+        display_modeset_events: [{ t: 2.1, from_hz: 120, to_hz: 59.94 }],
+        drag_miss_count: 1,
+        drag_verifications: [{ index: 3, label: "drag_slider", max_mad: 0.02, hit_verified: false }],
         max_frame_delta: { dx: 0, dy: 0, dw: 0, dh: 0 },
       })
     );
@@ -443,8 +470,8 @@ function runSelfTest() {
       "visual-notes": "Saw black flash in 3-up sheet",
     });
     const res1 = evaluateGate(loadLedger(ledgerFile));
-    if (res1.passed || res1.blockers.length < 4) {
-      throw new Error(`Expected FAIL with >=4 blockers, got passed=${res1.passed} blockers=${res1.blockers.length}`);
+    if (res1.passed || res1.blockers.length < 6) {
+      throw new Error(`Expected FAIL with >=6 blockers (incl. modeset + drag_miss), got passed=${res1.passed} blockers=${res1.blockers.length}`);
     }
     console.log(`  [PASS] Bad run cleanly blocked (${res1.blockers.length} blockers caught).`);
 

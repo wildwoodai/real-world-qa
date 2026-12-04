@@ -677,6 +677,20 @@ def detect_anomalies(
             span_s = max(1.0 / fps, (b_f - a_f) / fps)
             reversals = len(seq) - 1
             if reversals >= 3 and (b_f - a_f) <= max(burst_window * 2, int(round(fps * 3.0))):
+                # Distinguish real same-scene / alternating strobe flicker from intentional rapid
+                # playhead scrubbing across genuinely different shots (e.g. bright sky -> dark close-up
+                # -> wide scene) by verifying either structural similarity across transitions OR
+                # dark/blank oscillation frames!
+                step_corrs = [
+                    thumb_corr(frames[max(0, seq[k][0] - 1)]["thumb"], frames[seq[k][0]]["thumb"])
+                    for k in range(len(seq))
+                ]
+                step_corrs_sorted = sorted(step_corrs)
+                med_corr = step_corrs_sorted[len(step_corrs_sorted) // 2] if step_corrs_sorted else 1.0
+                has_dark_dip = any(frames[pt[0]]["dark_ratio"] >= 0.70 for pt in seq)
+                if med_corr < 0.72 and not has_dark_dip:
+                    idx_imp = j
+                    continue
                 peak_imp = max(seq, key=lambda x: x[2])
                 pre_f = max(0, a_f - 2)
                 post_f = min(n - 1, b_f + 2)
@@ -867,6 +881,87 @@ def detect_anomalies(
                     f"dMeanY={dy:+.1f}, dP95={dp95:+.1f}, dChroma={dchr:+.1f}"
                 ),
             })
+
+    # Mode B: Transient Triad Tone-Color Pop (1..12 frames / 16..220 ms) — catches brief Play-click /
+    # Pause-click HDR -> Rec.709 -> HDR flickers that rebound BEFORE the 80 ms step hold!
+    max_tone_pop_span = max(3, int(round(fps * 0.24)))
+    t_idx = 2
+    while t_idx < n - 3:
+        if t_idx in covered_flash_frames or t_idx in strobe_covered:
+            t_idx += 1
+            continue
+        best_tone_pop = None
+        for span in range(1, max_tone_pop_span + 1):
+            pre = t_idx - 1
+            post = t_idx + span
+            if post >= n:
+                break
+            if thumb_mad(frames[pre]["thumb"], frames[post]["thumb"]) > 6.5:
+                continue
+            corr_pp = thumb_corr(frames[pre]["thumb"], frames[post]["thumb"])
+            if corr_pp < 0.90:
+                continue
+            f_pre, f_post = frames[pre], frames[post]
+            if max(f_pre["mean_y"], f_post["mean_y"]) < 20.0:
+                continue
+            # Check worst tone deviation inside [t_idx .. post-1] while scene structure stays identical
+            for pk in range(t_idx, post):
+                if pk in covered_flash_frames or pk in strobe_covered:
+                    continue
+                corr_pk = thumb_corr(f_pre["thumb"], frames[pk]["thumb"])
+                if corr_pk < 0.85:
+                    continue
+                dy_pre = frames[pk]["mean_y"] - f_pre["mean_y"]
+                dy_post = frames[pk]["mean_y"] - f_post["mean_y"]
+                dp95_pre = frames[pk]["p95_y"] - f_pre["p95_y"]
+                dp95_post = frames[pk]["p95_y"] - f_post["p95_y"]
+                dchr_pre = frames[pk]["chroma_sat"] - f_pre["chroma_sat"]
+                dchr_post = frames[pk]["chroma_sat"] - f_post["chroma_sat"]
+                # Must depart from BOTH pre and post in the same direction (true pop & rebound!)
+                same_dir_y = (dy_pre * dy_post > 0) and min(abs(dy_pre), abs(dy_post)) >= 7.5
+                same_dir_p95 = (dp95_pre * dp95_post > 0) and min(abs(dp95_pre), abs(dp95_post)) >= 16.0
+                same_dir_chr = (dchr_pre * dchr_post > 0) and min(abs(dchr_pre), abs(dchr_post)) >= 6.0
+                if not (same_dir_y or same_dir_p95 or same_dir_chr):
+                    continue
+                tile_dy = [frames[pk]["tile_means"][k] - f_pre["tile_means"][k] for k in range(9)]
+                tile_dp95 = [frames[pk]["tile_p95s"][k] - f_pre["tile_p95s"][k] for k in range(9)]
+                coh_y = max(sum(1 for d in tile_dy if d >= 4.5), sum(1 for d in tile_dy if d <= -4.5)) >= 5
+                coh_p95 = max(sum(1 for d in tile_dp95 if d >= 9.0), sum(1 for d in tile_dp95 if d <= -9.0)) >= 5
+                if (same_dir_y and coh_y) or (same_dir_p95 and (coh_p95 or coh_y)) or (same_dir_chr and corr_pk >= 0.90):
+                    score = abs(dy_pre) + abs(dp95_pre) * 0.5 + abs(dchr_pre)
+                    if best_tone_pop is None or score > best_tone_pop[0]:
+                        best_tone_pop = (score, pre, pk, post, corr_pk, dy_pre, dp95_pre, dchr_pre)
+        if best_tone_pop is not None:
+            _, pre, pk, post, corr_pk, dy_pre, dp95_pre, dchr_pre = best_tone_pop
+            dur_ms = ((post - t_idx) / fps) * 1000.0
+            for cf in range(t_idx, post):
+                strobe_covered.add(cf)
+            raw_events.append({
+                "type": "TONE_COLOR_SNAP",
+                "severity": round(87.0 + min(10.0, (abs(dy_pre) + abs(dp95_pre) * 0.5) / 5.0), 2),
+                "start_frame": t_idx,
+                "peak_frame": pk,
+                "end_frame": post - 1,
+                "pre_frame": pre,
+                "post_frame": post,
+                "start_sec": round(frames[t_idx]["t"], 3),
+                "peak_sec": round(frames[pk]["t"], 3),
+                "duration_ms": round(dur_ms, 1),
+                "metrics": {
+                    "mode": "transient_tone_pop",
+                    "structural_corr": round(corr_pk, 4),
+                    "delta_mean_y": round(dy_pre, 2),
+                    "delta_p95_y": round(dp95_pre, 2),
+                    "delta_chroma_sat": round(dchr_pre, 2),
+                },
+                "summary": (
+                    f"TONE_COLOR_SNAP (transient {dur_ms:.0f}ms HDR/SDR pop) at t={frames[pk]['t']:.2f}s "
+                    f"(corr={corr_pk:.3f}): dMeanY={dy_pre:+.1f}, dP95={dp95_pre:+.1f}, dChroma={dchr_pre:+.1f}"
+                ),
+            })
+            t_idx = post + 1
+            continue
+        t_idx += 1
 
     # ------------------------------------------------------------------
     # 5. FREEZE_STALL (Optional: --expect-motion)
