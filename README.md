@@ -75,6 +75,7 @@ Whenever any glitch is detected, it exits with code **`2`** and automatically re
 | :--- | :--- | :--- |
 | [`scripts/temporal-video-audit.py`](scripts/temporal-video-audit.py) | Python 3 stdlib + `ffmpeg` | Frame-by-frame temporal glitch auditor + 3-up `BEFORE \| GLITCH \| AFTER` contact sheet renderer (`--self-test` verifies 7/7 synthetic cases) |
 | [`scripts/macos-session-recorder.py`](scripts/macos-session-recorder.py) | Python 3 stdlib + macOS `swiftc` + `screencapture` | Co-records continuous 60 fps macOS video, 40 Hz `CGWindowList` + all-layer (`0..2000`) `SecurityAgent` / CrashReporter modal sentinel, and real `CGEvent` HID hover/drag/click gestures |
+| [`scripts/windows-session-recorder.py`](scripts/windows-session-recorder.py) | Python 3 stdlib + Win32 `ctypes` + FFmpeg `ddagrab` | Co-records continuous 60 fps Windows DXGI swapchain video, 40 Hz `EnumWindows` + `CredentialUIBroker` / `Consent` / `WerFault` modal sentinel, and real `SendInput` HID hover/drag/click gestures |
 | [`scripts/qa-gate.mjs`](scripts/qa-gate.mjs) | Node 18+ (zero deps) | Deterministic Proof-of-Work ledger and hard release gate (`init`, `set-artifact`, `record-run`, `record-waiver`, `status`, `gate`, `--self-test`) |
 
 Platform playbooks for **macOS**, **Web / Playwright**, **Windows (`ddagrab` + FlaUI)**, and **Mobile (`simctl` / `adb`)** are in [`references/PLATFORM-PLAYBOOKS.md`](references/PLATFORM-PLAYBOOKS.md), and category-specific "First-60-Seconds Human Torture Scripts" are in [`references/HUMAN-JOURNEY-CHECKLISTS.md`](references/HUMAN-JOURNEY-CHECKLISTS.md).

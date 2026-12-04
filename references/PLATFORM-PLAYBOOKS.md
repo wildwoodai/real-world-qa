@@ -110,14 +110,24 @@ Assert `errors.length === 0`, `clsTotal < 0.05`, and `temporal-video-audit.py` e
 - Verify Authenticode signature (`Get-AuthenticodeSignature`) on installer and every bundled `.exe`/`.dll`.
 - Check SmartScreen / UAC / Credential Locker prompts cleanly on a non-elevated standard user session.
 
-### Live 60 fps Video + UIA Window Sentinel + Real `SendInput` Gestures
-- Capture continuous 60 fps video of the target window region using FFmpeg Desktop Duplication (`ddagrab` on Windows 10/11 — captures hardware D3D11/DXGI flip-model swapchains accurately, unlike legacy `gdigrab` which misses hardware overlays!):
-  ```powershell
-  ffmpeg -y -f lavfi -i "ddagrab=framerate=60:offset_x=0:offset_y=0:video_size=1920x1080" `
-    -c:v h264_nvenc -preset p4 -t 15 session.mp4
-  ```
-- Drive real HID mouse hover, drag, and keyboard gestures via `FlaUI` (UIA3) or Win32 `SendInput` while polling `GetWindowRect` + top-level modal dialogs at 40 Hz.
-- Run `python3 "<skill_dir>/scripts/temporal-video-audit.py" session.mp4 --out-dir audit --fps 60` on the recording.
+### Live 60 fps DXGI Video + 40 Hz Win32 Window/Modal Sentinel + Real `SendInput` Gestures
+Use the bundled zero-dependency Windows recorder [../scripts/windows-session-recorder.py](../scripts/windows-session-recorder.py) (uses the exact same `gestures.json` format as macOS):
+```powershell
+$env:PYTHONDONTWRITEBYTECODE = "1"
+python "$env:USERPROFILE\.gemini\config\skills\real-world-qa\scripts\windows-session-recorder.py" `
+  --app "C:\Path\To\MyApp.exe" `
+  --open-file "C:\Path\To\real-test-media.mp4" `
+  --out-dir "$env:TEMP\windows-qa-run" `
+  --duration 15 `
+  --fps 60 `
+  --hz 40 `
+  --script "$env:TEMP\gestures.json" `
+  --quit-after
+```
+- Captures hardware D3D11/D3D12/DXGI flip-model swapchains accurately via FFmpeg Desktop Duplication (`ddagrab`, unlike legacy `gdigrab` which misses hardware overlays), with automatic NVENC/libx264 encoding.
+- Monitors `EnumWindows` + `DwmGetWindowAttribute` at 40 Hz (`zero_window_ticks`, `max_frame_delta`, and unexpected `CredentialUIBroker.exe` / `Consent.exe` / `SmartScreen.exe` / `WerFault.exe` modal dialogs).
+- Replays real Win32 `SendInput` hover sweeps, continuous mouse-down drags, clicks, and keystrokes.
+- Then run `python "$env:USERPROFILE\.gemini\config\skills\real-world-qa\scripts\temporal-video-audit.py" "$env:TEMP\windows-qa-run\session.mp4" --out-dir "$env:TEMP\windows-qa-run\audit" --fps 60` on the recording!
 
 ---
 

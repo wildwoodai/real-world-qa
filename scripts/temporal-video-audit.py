@@ -61,33 +61,46 @@ def find_ffmpeg(explicit: Optional[str] = None) -> Tuple[str, Optional[str]]:
         v = os.environ.get(env_key)
         if v:
             candidates.append(v)
+    is_win = sys.platform == "win32"
+    exe_name = "ffmpeg.exe" if is_win else "ffmpeg"
+    probe_name = "ffprobe.exe" if is_win else "ffprobe"
     for dir_key in ("FFMPEG_DIR", "REAL_WORLD_QA_FFMPEG_DIR"):
         ff_dir = os.environ.get(dir_key)
         if ff_dir:
-            candidates.append(os.path.join(ff_dir, "ffmpeg"))
+            candidates.append(os.path.join(ff_dir, exe_name))
     which_ff = shutil.which("ffmpeg")
     if which_ff:
         candidates.append(which_ff)
-    candidates.extend([
-        "/opt/homebrew/bin/ffmpeg",
-        "/usr/local/bin/ffmpeg",
-        os.path.join(os.getcwd(), ".tools", "ffmpeg", "bin", "ffmpeg"),
-    ])
-    candidates.extend(sorted(glob.glob("/Applications/*.app/Contents/Resources/tools/ffmpeg/bin/ffmpeg")))
+    if is_win:
+        candidates.extend([
+            os.path.join(os.getcwd(), ".tools", "ffmpeg", "bin", "ffmpeg.exe"),
+            r"C:\ffmpeg\bin\ffmpeg.exe",
+            r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
+        ])
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            candidates.extend(sorted(glob.glob(os.path.join(local_app, "Microsoft", "WinGet", "Packages", "*FFmpeg*", "**", "ffmpeg.exe"), recursive=True)))
+    else:
+        candidates.extend([
+            "/opt/homebrew/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+            os.path.join(os.getcwd(), ".tools", "ffmpeg", "bin", "ffmpeg"),
+        ])
+        candidates.extend(sorted(glob.glob("/Applications/*.app/Contents/Resources/tools/ffmpeg/bin/ffmpeg")))
 
     ffmpeg_path: Optional[str] = None
     for cand in candidates:
-        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+        if cand and os.path.isfile(cand) and (is_win or os.access(cand, os.X_OK)):
             ffmpeg_path = cand
             break
     if not ffmpeg_path:
         raise FileNotFoundError(
-            "ffmpeg not found. Install ffmpeg (e.g. `brew install ffmpeg`) or pass --ffmpeg /path/to/ffmpeg."
+            "ffmpeg not found. Install ffmpeg (e.g. `brew install ffmpeg` or `winget install Gyan.FFmpeg`) or pass --ffmpeg /path/to/ffmpeg."
         )
 
     ffprobe_path: Optional[str] = None
-    sibling = os.path.join(os.path.dirname(ffmpeg_path), "ffprobe")
-    if os.path.isfile(sibling) and os.access(sibling, os.X_OK):
+    sibling = os.path.join(os.path.dirname(ffmpeg_path), probe_name)
+    if os.path.isfile(sibling) and (is_win or os.access(sibling, os.X_OK)):
         ffprobe_path = sibling
     else:
         ffprobe_path = shutil.which("ffprobe")

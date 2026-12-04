@@ -70,7 +70,7 @@ Every real-world UI/media session MUST capture **continuous 30–60 fps video** 
    - `unexpected_modal_ticks == 0` (no `SecurityAgent`, crash dialog, or broken permission sheet).
 7. **Clean Quit & Cold Relaunch** (verifies persistence, hardware display/audio restore, zero zombie processes, zero repeated prompts).
 
-On macOS, run [scripts/macos-session-recorder.py](./scripts/macos-session-recorder.py) to co-record 60 fps window/screen video + 40 Hz `CGWindowList` + all-layer `SecurityAgent` sentinel + real `CGEvent` HID gestures in one command.
+On macOS, run [scripts/macos-session-recorder.py](./scripts/macos-session-recorder.py) to co-record 60 fps window/screen video + 40 Hz `CGWindowList` + all-layer `SecurityAgent` sentinel + real `CGEvent` HID gestures in one command. On Windows 10/11, run [scripts/windows-session-recorder.py](./scripts/windows-session-recorder.py) to co-record 60 fps `ddagrab` DXGI swapchain video + 40 Hz Win32 `EnumWindows` / `CredentialUIBroker` / `WerFault` modal sentinel + real `SendInput` HID gestures using the exact same `gestures.json` format.
 
 ### Stage 3 · Run Deterministic Frame-by-Frame Temporal Glitch Audit
 NEVER judge a recording by skimming 2 static frames or watching at 1 fps. Run [scripts/temporal-video-audit.py](./scripts/temporal-video-audit.py) on **EVERY** recorded `.mov` / `.mp4` / `.webm`:
@@ -135,6 +135,7 @@ node "<skill_dir>/scripts/qa-gate.mjs" gate \
 ## Bundled Tools & References
 - [scripts/temporal-video-audit.py](./scripts/temporal-video-audit.py) — Zero-pip-dependency 30–60 fps temporal glitch detector + 3-up anomaly contact sheet renderer (`--self-test` supported).
 - [scripts/macos-session-recorder.py](./scripts/macos-session-recorder.py) — macOS 60 fps capture + 40 Hz `CGWindowList`/all-layer `SecurityAgent` sentinel + real `CGEvent` HID mouse/hover/drag driver.
+- [scripts/windows-session-recorder.py](./scripts/windows-session-recorder.py) — Windows 10/11 60 fps `ddagrab` DXGI capture + 40 Hz Win32 `EnumWindows` / `CredentialUIBroker` / `WerFault` modal sentinel + real `SendInput` HID driver.
 - [scripts/qa-gate.mjs](./scripts/qa-gate.mjs) — Deterministic Proof-of-Work QA release gate (`--self-test` supported).
 - [references/RESEARCH-SYNTHESIS.md](./references/RESEARCH-SYNTHESIS.md) — Industry best practices and explicit attributions for Anthropic, Google/Gemini, Microsoft/Playwright, Cursor, and open-source GitHub QA repos.
 - [references/PLATFORM-PLAYBOOKS.md](./references/PLATFORM-PLAYBOOKS.md) — Exact capture & automation recipes for macOS, Windows, Web/Playwright, and Mobile.
